@@ -1447,7 +1447,6 @@ function Delay.snapshot()
         observed = stats.observed, captured = stats.captured, retained = packets.count }
 end
 
-
 -- Passive triage, not an exploit verifier. Never sends, blocks, changes, or decodes executable data.
 local Scanner = {
     enabled = true, queue = Extras.ring(256), findings = Extras.ring(200), byKey = {},
@@ -1563,7 +1562,6 @@ function Scanner.snapshot()
             send = RAKNET.canSend, signature = RAKNET.sendSignature, readOnlyPackets = Compat.readOnlyPackets,
             diagnostics = table.clone(Compat.diagnostics) }, findings = findings }
 end
-
 
 local function capturePacket(direction, packet)
     if not alive then
@@ -4313,7 +4311,6 @@ do
     end)
 end
 
-
 do
     Delay.bar = create("Frame", { Name = "GlobalDelayBar", BackgroundColor3 = COLORS.PanelAlt,
         BorderSizePixel = 0, Position = UDim2.fromOffset(0, 96), Size = UDim2.new(1, 0, 0, 48),
@@ -4358,7 +4355,6 @@ do
     end)
     Delay.refresh()
 end
-
 
 do
     local buttons = { detailsTabButton, rulesTabButton, repeater.tabButton, statsTabButton, Extras.tabButton }
@@ -4475,7 +4471,6 @@ do
         if not ok then showToast("scanner export failed: " .. tostring(err), "error") end
     end)
 end
-
 
 local dragging = false
 local dragOrigin
