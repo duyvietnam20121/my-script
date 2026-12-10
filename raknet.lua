@@ -1,6 +1,7 @@
 --!nocheck
 
--- RAKNET SPY 3.2
+-- RAKNET SPY 3.3
+-- v3.3: lower capture overhead, cached filter normalization, and throttled row rendering.
 -- Cross-executor Wireshark-style Roblox RakNet packet inspector.
 -- v3.0: bounded rings, incremental filters, analysis, bookmarks, CSV and rerun cleanup.
 -- Existing protocol labels are best-effort heuristics, not verified wire schemas.
@@ -108,7 +109,7 @@ function Compat.popup(reason)
         item.TextXAlignment, item.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
         item.Position, item.Size, item.Parent = UDim2.fromOffset(20, y), UDim2.new(1, -60, 0, height), panel
     end
-    label("ErrorTitle", "RAKNET SPY 3.2", 20, 26, 18, Color3.fromRGB(61, 201, 255))
+    label("ErrorTitle", "RAKNET SPY 3.3", 20, 26, 18, Color3.fromRGB(61, 201, 255))
     label("ErrorHeading", "RAKNET API UNAVAILABLE", 54, 25, 14, Color3.fromRGB(255, 115, 115))
     label("ErrorReason", tostring(reason):sub(1, 460), 86, 98, 12, Color3.fromRGB(225, 234, 243))
     label("ErrorHelp", "Enable your executor's RakNet feature, or use an executor with packet capture support. No inspector callbacks remain active.", 184, 40, 11, Color3.fromRGB(135, 151, 168))
@@ -130,10 +131,10 @@ function Compat.popup(reason)
     button("ErrorDismissX", "X", UDim2.new(1, -42, 0, 12), UDim2.fromOffset(30, 28))
     button("ErrorClose", "CLOSE", UDim2.new(1, -108, 1, -34), UDim2.fromOffset(88, 26))
     table.insert(connections, gui.Destroying:Connect(close))
-    session = { shutdown = close, version = "3.2.0", error = tostring(reason) }
+    session = { shutdown = close, version = "3.3.0", error = tostring(reason) }
     Compat.environment.__RakNetSpyBetaSession = session
     if LIVE_STATE and type(LIVE_STATE.onCleanup) == "function" then LIVE_STATE.onCleanup(close) end
-    if not Compat.parentGui(gui) then close(); warn("[RAKNET SPY 3.2] GUI parenting failed: " .. tostring(reason)) end
+    if not Compat.parentGui(gui) then close(); warn("[RAKNET SPY 3.3] GUI parenting failed: " .. tostring(reason)) end
 end
 
 function Compat.detect()
@@ -241,7 +242,7 @@ end
 
 -- BEGIN INSPECTOR CORE (embedded; no runtime require)
 local Extras = {
-    version = "3.2.0", maxPackets = 10000, maxBytes = 8 * 1024 * 1024,
+    version = "3.3.0", maxPackets = 10000, maxBytes = 8 * 1024 * 1024,
     retainedBytes = 0, evicted = 0, dropped = 0, revision = 0,
     dirty = true, follow = true, filterError = nil, lastFilterRefresh = 0,
     endian = "LE", reference = nil, exportSerial = 0,
@@ -331,7 +332,11 @@ function Extras.compileFilter(text)
             local negated = raw:sub(1, 1) == "!"
             local token = negated and raw:sub(2) or raw
             if token == "" then return nil, "negation requires a condition" end
-            local entry = { token = token, negated = negated }
+            local entry = {
+                token = token,
+                normalized = string.lower(token),
+                negated = negated,
+            }
             local hex = token:lower():match("^hex[:=](.*)$")
             if hex then
                 entry.bytes, err = Extras.strictHex(hex)
@@ -667,15 +672,23 @@ local function valueToBytes(value)
         local output = {}
 
         if startsAtZero then
-            local index = 0
-            while index < 1024 * 1024 do
-                local byte = safeMember(value, index)
-                if byte == nil then
-                    break
+            local ok, zeroBased = pcall(function()
+                local result = table.create(math.min(count + 1, 1024 * 1024))
+                local index = 0
+                while index < 1024 * 1024 do
+                    local byte = value[index]
+                    if byte == nil then
+                        break
+                    end
+                    result[#result + 1] = math.clamp(math.floor(tonumber(byte) or 0), 0, 255)
+                    index = index + 1
                 end
-                output[#output + 1] = math.clamp(math.floor(tonumber(byte) or 0), 0, 255)
-                index = index + 1
+                return result
+            end)
+            if not ok then
+                return nil
             end
+            output = zeroBased
         else
             output = table.create(count)
             for index = 1, count do
@@ -1752,7 +1765,7 @@ for index, width in ipairs({ 12, 16, 9 }) do
     })
 end
 
-makeLabel(topBar, "RAKNET SPY 3.2", UDim2.fromOffset(46, 5), UDim2.fromOffset(175, 22), {
+makeLabel(topBar, "RAKNET SPY 3.3", UDim2.fromOffset(46, 5), UDim2.fromOffset(175, 22), {
     Font = FONT_BOLD,
     TextSize = 14,
     Color = COLORS.Text,
@@ -3249,18 +3262,25 @@ local function matchIdList(actual, value)
     return false
 end
 
+local FILTER_NUMERIC_FIELDS = {
+    time = "timestamp",
+    seq = "number",
+    size = "size",
+    origsize = "originalSize",
+}
+
 local function tokenMatches(packet, token)
-    local lower = string.lower(token)
+    -- packetMatchesFilter passes the pre-normalized token from compileFilter.
+    local lower = token
     if lower == "bookmarked" or lower == "starred" then return packet.bookmarked == true end
     local note = lower:match("^note[:=](.+)$")
     if note then return string.find(string.lower(packet.note or ""), note, 1, true) ~= nil end
     local peer = lower:match("^sys[:=](.+)$")
     if peer then return string.find(string.lower(packet.systemIdentifier), peer, 1, true) ~= nil end
     local field, operator, expected = lower:match("^(%a+)([<>!=]+)(.+)$")
-    local numericFields = { time = "timestamp", seq = "number", size = "size", origsize = "originalSize" }
-    if field and numericFields[field] then
+    if field and FILTER_NUMERIC_FIELDS[field] then
         if operator ~= "=" and operator ~= "!=" and operator ~= ">" and operator ~= "<" and operator ~= ">=" and operator ~= "<=" then return false end
-        return compareNumber(packet[numericFields[field]], operator, parseNumber(expected))
+        return compareNumber(packet[FILTER_NUMERIC_FIELDS[field]], operator, parseNumber(expected))
     end
 
     if lower == "physics" or lower == "movement" or lower == "type:physics" or lower == "class:physics" then
@@ -3375,7 +3395,7 @@ local function packetMatchesFilter(packet, groups)
         for _, entry in ipairs(group) do
             local matched
             if entry.bytes then matched = containsSequence(packet.bytes, entry.bytes)
-            else matched = tokenMatches(packet, entry.token) end
+            else matched = tokenMatches(packet, entry.normalized or string.lower(entry.token)) end
             if (not entry.negated and not matched) or (entry.negated and matched) then all = false; break end
         end
         if all then return true end
@@ -4566,6 +4586,8 @@ end)
 
 local lastStatsRefresh = 0
 local lastRuleRefresh = 0
+local lastListRefresh = 0
+local LIST_REFRESH_INTERVAL = 0.05
 
 bind(RunService.Heartbeat, function()
     if not alive then
@@ -4585,7 +4607,9 @@ bind(RunService.Heartbeat, function()
         rebuildFilter()
     end
 
-    if listDirty and screenGui.Enabled and not minimized then
+    if listDirty and screenGui.Enabled and not minimized
+        and now - lastListRefresh >= LIST_REFRESH_INTERVAL then
+        lastListRefresh = now
         renderRows()
     end
     if Extras.dirty and activeTab == "analysis" then Extras.refreshAnalysis() end
@@ -4711,7 +4735,7 @@ repeater:refresh()
 refreshStats()
 
 print(
-    "[RAKNET SPY 3.2] loaded via "
+    "[RAKNET SPY 3.3] loaded via "
         .. RAKNET.label
         .. " · "
         .. RAKNET.hookSummary
