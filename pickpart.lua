@@ -1,5 +1,5 @@
 --[[
-    PickPart v2: fly + part picker (Roblox executor script)
+    PickPart v3: fly + part picker (Roblox executor script)
 
     Controls (PC):
         F            toggle fly
@@ -9,30 +9,17 @@
         RightShift   show / hide the panel
         W A S D / Space / Ctrl   move / up / down
 
-    Changes vs v1:
-        * Movement input is polled with UIS:IsKeyDown -> no more "stuck keys"
-        * Panel is dragged by its title bar only
-        * Hotkeys for speed and panel visibility
-        * Leaving a seat while flying puts the humanoid back into Physics state
-        * sitOnPart split into small helpers
-        * `new()` helper removes ~200 lines of Instance boilerplate
-        * Drag connection no longer leaks on cleanup
-        * Cleanup also runs on CharacterRemoving
-
     Changes vs v2:
-        * lightenPart: single pass (removed duplicated block)
-        * requestNetworkOwner() is now called for the PICKED part itself
-          (previously only welded siblings got ownership -> server kept
-          simulating the part, so it never felt light on the client)
-        * MAX_PARTS cap respected on welded siblings
-        * NEW: CONFIG.LIGHTEN.SELF.MASSLESS
-          When a part is picked, every character limb / torso becomes
-          Massless and the HumanoidRootPart's density is lowered to
-          MIN_DENSITY. The picked part now carries the whole assembly
-          (character weight is "absorbed" by the part) -> assembly mass
-          goes from ~50 to ~0.1, so the part truly feels light.
-          Re-enforced every second (game scripts like to reset Massless)
-          and fully restored on seat exit / respawn.
+        * FIX: character weight was NOT actually absorbed while seated.
+          Humanoid resets `Massless` on limbs constantly, so they snapped
+          back to density ~1.0 (~50 mass) -> assembly felt heavy.
+          Now ALL character parts get MIN_DENSITY (0.01) via
+          CustomPhysicalProperties, which humanoid cannot reset.
+          Massless is still applied as a bonus on non-root parts.
+        * Re-apply runs EVERY frame while seated (was every 1s).
+        * WASD is sunk via CAS while seated, so the humanoid movement
+          force can't fight the fly LinearVelocity.
+        * Diagnostic log prints assembly mass 0.3s after a pick.
 ]]
 
 --==================================================
@@ -166,13 +153,11 @@ local CONFIG = {
         UNIFORM = false,
         ANTI_GRAVITY = true,
 
-        -- ⭐ NEW: absorb the character's weight into the picked part.
-        -- Every character limb / torso becomes Massless, HRP's density
-        -- is lowered to MIN_DENSITY. The picked part then carries the
-        -- whole assembly, so assembly mass drops from ~50 to ~0.1.
+        -- Absorb character weight into the picked part.
+        -- ALL character parts get MIN_DENSITY (persists through humanoid
+        -- resets); non-root parts also get Massless as a bonus.
         SELF = {
             MASSLESS = true,
-            REAPPLY_INTERVAL = 1,  -- seconds between re-enforces
         },
 
         PLAYERS = {
@@ -402,7 +387,7 @@ local function isSeated()
 end
 
 --==================================================
--- BLOCK JUMP WHILE SEATED
+-- BLOCK JUMP + WASD WHILE SEATED
 --==================================================
 
 local SPACE_ACTION = randomName()
@@ -419,6 +404,24 @@ CAS:BindActionAtPriority(
     false,
     3000,
     KC.Space
+)
+
+-- Prevent humanoid movement force from fighting fly velocity while seated.
+-- Fly reads WASD via UIS:IsKeyDown (raw input), so sinking is safe.
+local MOVE_ACTION = randomName()
+
+CAS:BindActionAtPriority(
+    MOVE_ACTION,
+    function()
+        if isSeated() then
+            return Enum.ContextActionResult.Sink
+        end
+
+        return Enum.ContextActionResult.Pass
+    end,
+    false,
+    3000,
+    KC.W, KC.A, KC.S, KC.D
 )
 
 connect(UIS.JumpRequest, function()
@@ -669,9 +672,11 @@ local lightened = {}
 local lightenSeen = setmetatable({}, { __mode = "k" })
 local massless = {}  -- other players' parts we set Massless: part -> original value
 
--- ⭐ NEW: character weight absorption
-local charMassless = setmetatable({}, { __mode = "k" })    -- char part -> original Massless (false)
-local charHRPOriginal = setmetatable({}, { __mode = "k" }) -- HRP -> original CustomPhysicalProperties (or false)
+-- Character weight absorption state.
+-- charPhysical: persistent (humanoid cannot reset CustomPhysicalProperties)
+-- charMassless: bonus (humanoid CAN reset Massless)
+local charPhysical = setmetatable({}, { __mode = "k" })
+local charMassless = setmetatable({}, { __mode = "k" })
 
 local antiGen = 0
 local antiObjects = {}
@@ -718,33 +723,37 @@ local function startAntiGravity(part)
     end)
 end
 
--- ⭐ NEW: character massless helpers
+--- Absorb character weight into the picked part.
+--- Key: lower density on ALL character parts (persists through humanoid
+--- resets). Non-root parts also get Massless as a bonus.
 local function masslessCharacter(char, cfg)
     if not char then return end
 
     for _, p in ipairs(char:GetDescendants()) do
         if p:IsA("BasePart") and not p.Anchored then
-            if p.Name == "HumanoidRootPart" then
-                -- HRP is the assembly root: Massless has no effect there.
-                -- Lower its density instead so its contribution is tiny.
-                local ok, cur = pcall(function() return p.CurrentPhysicalProperties end)
+            -- 1) Lower density on ALL parts — this is what actually sticks
+            local ok, cur = pcall(function()
+                return p.CurrentPhysicalProperties
+            end)
 
-                if ok and cur.Density > cfg.MIN_DENSITY + 0.0001 then
-                    if charHRPOriginal[p] == nil then
-                        charHRPOriginal[p] = p.CustomPhysicalProperties or false
-                    end
-
-                    pcall(function()
-                        p.CustomPhysicalProperties = PhysicalProperties.new(
-                            cfg.MIN_DENSITY,
-                            cur.Friction,
-                            cur.Elasticity,
-                            cur.FrictionWeight,
-                            cur.ElasticityWeight
-                        )
-                    end)
+            if ok and cur.Density > cfg.MIN_DENSITY + 0.0001 then
+                if charPhysical[p] == nil then
+                    charPhysical[p] = p.CustomPhysicalProperties or false
                 end
-            elseif not p.Massless then
+
+                pcall(function()
+                    p.CustomPhysicalProperties = PhysicalProperties.new(
+                        cfg.MIN_DENSITY,
+                        cur.Friction,
+                        cur.Elasticity,
+                        cur.FrictionWeight,
+                        cur.ElasticityWeight
+                    )
+                end)
+            end
+
+            -- 2) Bonus: Massless on non-root parts (may be reset, harmless)
+            if p.Name ~= "HumanoidRootPart" and not p.Massless then
                 if charMassless[p] == nil then
                     charMassless[p] = false
                 end
@@ -758,20 +767,20 @@ local function masslessCharacter(char, cfg)
 end
 
 local function restoreCharacterMass()
+    for part, original in pairs(charPhysical) do
+        pcall(function()
+            part.CustomPhysicalProperties = original or nil
+        end)
+    end
+
     for part, original in pairs(charMassless) do
         pcall(function()
             part.Massless = original
         end)
     end
 
-    for part, original in pairs(charHRPOriginal) do
-        pcall(function()
-            part.CustomPhysicalProperties = original or nil
-        end)
-    end
-
+    table.clear(charPhysical)
     table.clear(charMassless)
-    table.clear(charHRPOriginal)
 end
 
 -- Workspace-wide lightening job
@@ -811,7 +820,6 @@ local function restoreLightened()
         end)
     end
 
-    -- ⭐ NEW: restore character parts to normal weight
     restoreCharacterMass()
 
     table.clear(massless)
@@ -1020,12 +1028,6 @@ local function requestNetworkOwner(part)
     end)
 end
 
---- Single clean pass:
----   1. claim network ownership of the picked part (was MISSING before)
----   2. lighten the picked part
----   3. lighten + massless its welded (non-character) siblings, capped
----   4. absorb character weight (masslessCharacter)
----   5. attach anti-gravity force
 local function lightenPart(part)
     local cfg = CONFIG.LIGHTEN
 
@@ -1033,13 +1035,12 @@ local function lightenPart(part)
         return
     end
 
-    -- 1 & 2: main part — MUST claim ownership or the server keeps
-    -- simulating it, and lightening has no visible effect on the client
+    -- 1) Pick part itself: claim ownership + lighten
     lightenSeen[part] = nil
     requestNetworkOwner(part)
     lightenOne(part, cfg)
 
-    -- 3: welded siblings (never character parts, capped at MAX_PARTS)
+    -- 2) Welded siblings (non-character), capped at MAX_PARTS
     local ok, connected = pcall(part.GetConnectedParts, part, true)
 
     if ok then
@@ -1072,13 +1073,12 @@ local function lightenPart(part)
         end
     end
 
-    -- 4: ⭐ absorb the character's weight into the picked part
+    -- 3) Absorb character weight (density on ALL parts + Massless bonus)
     if cfg.SELF.MASSLESS then
         masslessCharacter(LP.Character, cfg)
     end
 
-    -- 5: anti-gravity (re-reads AssemblyMass every 0.25s, so it now
-    -- reflects the tiny post-lighten mass)
+    -- 4) Anti-gravity (re-reads AssemblyMass every 0.25s)
     startAntiGravity(part)
 end
 
@@ -1312,6 +1312,16 @@ local function onPicked(hum, part, obj)
     lightenPart(part)
     startGlobalLighten()
     startPushGuard()
+
+    -- Diagnostic: verify assembly mass actually dropped
+    taskDelay(0.3, function()
+        if pickedPart and pickedPart.Parent then
+            print(string.format(
+                "[PickPart] assembly mass = %.3f",
+                pickedPart.AssemblyMass
+            ))
+        end
+    end)
 end
 
 local function canPick(part, char, hum)
@@ -1659,7 +1669,6 @@ end
 local statusTimer = 0
 local highlightTimer = 0
 local nearbyTimer = 0
-local charMassTimer = 0
 local simTimer = 0
 local comTimer = 0
 local stabTimer = 0
@@ -1817,7 +1826,13 @@ connect(RunService.Heartbeat, function(dt)
     end
 
     if currentSeat and CONFIG.LIGHTEN.ENABLED then
-        -- Nearby lightening
+        -- ⭐ Re-enforce character weight absorption EVERY frame
+        -- (humanoid resets Massless constantly, so density must be
+        -- re-applied too in case a game script restores it)
+        if CONFIG.LIGHTEN.SELF.MASSLESS then
+            masslessCharacter(LP.Character, CONFIG.LIGHTEN)
+        end
+
         if CONFIG.LIGHTEN.NEARBY.ENABLED then
             nearbyTimer += dt
 
@@ -1826,20 +1841,8 @@ connect(RunService.Heartbeat, function(dt)
                 lightenNearby()
             end
         end
-
-        -- ⭐ NEW: periodically re-enforce character massless
-        -- (game scripts / humanoid state resets like to undo it)
-        if CONFIG.LIGHTEN.SELF.MASSLESS then
-            charMassTimer += dt
-
-            if charMassTimer >= CONFIG.LIGHTEN.SELF.REAPPLY_INTERVAL then
-                charMassTimer = 0
-                masslessCharacter(LP.Character, CONFIG.LIGHTEN)
-            end
-        end
     else
         nearbyTimer = CONFIG.LIGHTEN.NEARBY.INTERVAL
-        charMassTimer = CONFIG.LIGHTEN.SELF.REAPPLY_INTERVAL
     end
 end)
 
@@ -2357,6 +2360,7 @@ local function fullCleanup()
     end
 
     CAS:UnbindAction(SPACE_ACTION)
+    CAS:UnbindAction(MOVE_ACTION)
 
     for _, c in ipairs(connections) do
         pcall(c.Disconnect, c)
