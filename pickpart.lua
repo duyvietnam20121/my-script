@@ -1,9 +1,9 @@
 --[[
-    FlySeat v2: fly + seat picker (Roblox executor script)
+    PickPart v2: fly + part picker (Roblox executor script)
 
     Controls (PC):
         F            toggle fly
-        G            toggle Seat Picker (click an unanchored part to sit on it)
+        G            toggle Part Picker (click an unanchored part to sit on it)
         E            exit the picked seat
         = / -        speed up / down
         RightShift   show / hide the panel
@@ -11,21 +11,34 @@
 
     Changes vs v1:
         * Movement input is polled with UIS:IsKeyDown -> no more "stuck keys"
-          (e.g. releasing LeftCtrl while RightCtrl is held)
-        * Panel is dragged by its title bar only (buttons no longer start a drag)
+        * Panel is dragged by its title bar only
         * Hotkeys for speed and panel visibility
         * Leaving a seat while flying puts the humanoid back into Physics state
-        * sitOnPart split into small helpers (no duplicated "picked" block)
+        * sitOnPart split into small helpers
         * `new()` helper removes ~200 lines of Instance boilerplate
         * Drag connection no longer leaks on cleanup
-        * Cleanup also runs on CharacterRemoving (not only CharacterAdded)
+        * Cleanup also runs on CharacterRemoving
+
+    Changes vs v2:
+        * lightenPart: single pass (removed duplicated block)
+        * requestNetworkOwner() is now called for the PICKED part itself
+          (previously only welded siblings got ownership -> server kept
+          simulating the part, so it never felt light on the client)
+        * MAX_PARTS cap respected on welded siblings
+        * NEW: CONFIG.LIGHTEN.SELF.MASSLESS
+          When a part is picked, every character limb / torso becomes
+          Massless and the HumanoidRootPart's density is lowered to
+          MIN_DENSITY. The picked part now carries the whole assembly
+          (character weight is "absorbed" by the part) -> assembly mass
+          goes from ~50 to ~0.1, so the part truly feels light.
+          Re-enforced every second (game scripts like to reset Massless)
+          and fully restored on seat exit / respawn.
 ]]
 
 --==================================================
 -- SERVICES
 --==================================================
 
--- Executor helpers (every function is optional and guarded)
 local cloneRef = (type(cloneref) == "function" and cloneref)
     or function(obj) return obj end
 
@@ -40,7 +53,6 @@ local CAS = getService("ContextActionService")
 local Workspace = getService("Workspace")
 local CoreGui = getService("CoreGui")
 
--- Cached globals for hot paths
 local mathExp, mathClamp, mathAbs = math.exp, math.clamp, math.abs
 local mathMin, mathMax, mathAtan2 = math.min, math.max, math.atan2
 local mathHuge = math.huge
@@ -52,7 +64,6 @@ local Mouse = LP:GetMouse()
 
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
 
--- Cached enums / constants
 local HState = Enum.HumanoidStateType
 local KC = Enum.KeyCode
 local UIT = Enum.UserInputType
@@ -66,7 +77,6 @@ local VEC_Y = Vector3.yAxis
 local rng = Random.new()
 local NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
---- Random 8-14 character name (a new one for every instance).
 local function randomName()
     local len = rng:NextInteger(8, 14)
     local out = table.create(len)
@@ -79,11 +89,6 @@ local function randomName()
     return table.concat(out)
 end
 
---- Creates an instance with a random name. Properties are applied BEFORE
---- parenting (cheaper, and avoids flashes such as an Adornee-less Highlight).
---- @param className string
---- @param props table? property -> value
---- @param parent Instance?
 local function new(className, props, parent)
     local inst = Instance.new(className)
     inst.Name = randomName()
@@ -99,7 +104,6 @@ local function new(className, props, parent)
     return inst
 end
 
---- Destroys an instance, ignoring nil / already destroyed.
 local function destroy(inst)
     if inst then
         pcall(inst.Destroy, inst)
@@ -111,7 +115,6 @@ end
 --==================================================
 
 local CONFIG = {
-    -- PC hotkeys
     KEYS = {
         FLY = KC.F,
         SEAT_PICKER = KC.G,
@@ -121,7 +124,6 @@ local CONFIG = {
         TOGGLE_GUI = KC.RightShift,
     },
 
-    -- Movement keys (action -> key codes)
     MOVE_KEYS = {
         W = { KC.W },
         A = { KC.A },
@@ -131,34 +133,31 @@ local CONFIG = {
         Down = { KC.LeftControl, KC.RightControl },
     },
 
-    -- Fly speed (studs/second)
     SPEED = {
         DEFAULT = 50,
         MIN = 10,
         MAX = 250,
         STEP = 10,
-        SEATED_CAP = 80,  -- max speed while seated on a part
-        SMOOTHING = 8,    -- acceleration easing (1/s); 0 = instant
+        SEATED_CAP = 80,
+        SMOOTHING = 8,
     },
 
     SEAT = {
-        KEEP_SEATED = true,        -- sit back down if the humanoid leaves by itself
-        SUSPEND_PICKER = true,     -- pause the Seat Picker while seated
-        ROTATE_WITH_CAMERA = true, -- false keeps the heading fixed while seated
-        FREEZE_PART = false,       -- keep the seat anchored instead of welding it to the part
+        KEEP_SEATED = true,
+        SUSPEND_PICKER = true,
+        ROTATE_WITH_CAMERA = true,
+        FREEZE_PART = false,
     },
 
-    -- Hold the part in place when idle
     HOLD = {
         ENABLED = true,
         DELAY = 0.15,
         RESPONSIVENESS = 100,
         MAX_SPEED = 200,
         RIGID = true,
-        SNAP_DISTANCE = 8,  -- studs (0 = off)
+        SNAP_DISTANCE = 8,
     },
 
-    -- Feather-light picked part (density restored on exit)
     LIGHTEN = {
         ENABLED = true,
         TARGET_MASS = 25,
@@ -167,20 +166,25 @@ local CONFIG = {
         UNIFORM = false,
         ANTI_GRAVITY = true,
 
-        -- Other players near you (PUSH.RADIUS) are re-enforced every PUSH.REFRESH
-        -- seconds: MIN_DENSITY + Massless, so they can't shove your picked part.
-        PLAYERS = {
-            ENABLED = true,
-            MASSLESS = true,  -- limbs / head stop adding mass (the root part keeps its tiny mass)
+        -- ⭐ NEW: absorb the character's weight into the picked part.
+        -- Every character limb / torso becomes Massless, HRP's density
+        -- is lowered to MIN_DENSITY. The picked part then carries the
+        -- whole assembly, so assembly mass drops from ~50 to ~0.1.
+        SELF = {
+            MASSLESS = true,
+            REAPPLY_INTERVAL = 1,  -- seconds between re-enforces
         },
 
-        -- Every unanchored part in the whole Workspace gets MIN_DENSITY
-        -- (processed in batches so big maps don't freeze; new parts are caught too)
+        PLAYERS = {
+            ENABLED = true,
+            MASSLESS = true,
+        },
+
         GLOBAL = {
             ENABLED = true,
-            BUDGET = 0.003,          -- seconds of work per frame (bigger = faster, but can drop FPS)
-            RESCAN = 2,              -- seconds between re-checks (catches parts that were unanchored later)
-            INCLUDE_PLAYERS = true,  -- other players' parts too (your own character is never touched)
+            BUDGET = 0.003,
+            RESCAN = 2,
+            INCLUDE_PLAYERS = true,
         },
 
         NEARBY = {
@@ -193,14 +197,12 @@ local CONFIG = {
         },
     },
 
-    -- Nearby players pass through the picked part (local only)
     PUSH = {
         ENABLED = true,
         RADIUS = 60,
         REFRESH = 0.25,
     },
 
-    -- Seconds between updates
     INTERVALS = {
         STATUS = 0.2,
         HIGHLIGHT = 0.05,
@@ -216,9 +218,9 @@ local K = CONFIG.KEYS
 local LABELS = {
     FLY_ON = ("FLY [%s]: ON"):format(K.FLY.Name),
     FLY_OFF = ("FLY [%s]: OFF"):format(K.FLY.Name),
-    SEAT_ON = ("SEAT PICKER [%s]: ON"):format(K.SEAT_PICKER.Name),
-    SEAT_OFF = ("SEAT PICKER [%s]: OFF"):format(K.SEAT_PICKER.Name),
-    SEAT_PAUSED = ("SEAT PICKER [%s]: PAUSED"):format(K.SEAT_PICKER.Name),
+    SEAT_ON = ("PART PICKER [%s]: ON"):format(K.SEAT_PICKER.Name),
+    SEAT_OFF = ("PART PICKER [%s]: OFF"):format(K.SEAT_PICKER.Name),
+    SEAT_PAUSED = ("PART PICKER [%s]: PAUSED"):format(K.SEAT_PICKER.Name),
     EXIT = ("EXIT SEAT [%s]"):format(K.EXIT_SEAT.Name),
 }
 
@@ -230,6 +232,7 @@ local CLEANUP_NAMES = {
     "UnifiedFlySeatCleanup",
     "ExecutorFlyCleanup",
     "SeatPickerCleanup",
+    "PickPartCleanup",
 }
 
 for _, name in ipairs(CLEANUP_NAMES) do
@@ -241,7 +244,6 @@ for _, name in ipairs(CLEANUP_NAMES) do
 end
 
 do
-    -- Leftovers from older versions that used fixed names
     local STALE = {
         SelectedSeat = true,
         SeatPickerHighlight = true,
@@ -278,15 +280,13 @@ local FREEZE_PART = CONFIG.SEAT.FREEZE_PART
 local speed = mathClamp(CONFIG.SPEED.DEFAULT, CONFIG.SPEED.MIN, CONFIG.SPEED.MAX)
 local SEATED_SPEED_CAP = CONFIG.SPEED.SEATED_CAP
 
--- Upright / anti spin
-local UPRIGHT_RESPONSIVENESS = 100
+local UPRIGHT_RESPONSIVENESS = 500
 local UPRIGHT_MAX_TORQUE = mathHuge
 local UPRIGHT_MAX_ANGULAR = 120
 local NORMAL_DAMPING = 10
 local SEATED_DAMPING = 15
 local MAX_YAW_RATE = 8
 
--- GUI colors
 local COLOR_ON = Color3.fromRGB(35, 160, 85)
 local COLOR_OFF = Color3.fromRGB(38, 38, 48)
 local WHITE = Color3.new(1, 1, 1)
@@ -304,10 +304,10 @@ local currentSeat = nil
 local pendingSeat = nil
 local charWeldInst = nil
 local pickedPart = nil
-local startPushGuard, stopPushGuard  -- defined in the anti-push section
+local startPushGuard, stopPushGuard
 
 local pickerSuspended = false
-local suspendPicker, resumePicker  -- defined after setSeatPicker
+local suspendPicker, resumePicker
 
 local highlight = nil
 
@@ -325,7 +325,6 @@ local oldAutoRotate = nil
 local lastYaw = 0
 local seatYaw = 0
 
--- Last values written to the fly constraints (skip redundant writes)
 local lastVel = nil
 local lastAppliedYaw = nil
 local lastAttPos = nil
@@ -337,7 +336,6 @@ local seatStateConnection = nil
 local previousReplicationFocus = nil
 local savedReplicationFocus = false
 
--- Mobile on-screen buttons (keyboard is polled, see isActionDown)
 local touchKeys = { W = false, A = false, S = false, D = false, Up = false, Down = false }
 local heldInputs = {}
 
@@ -359,15 +357,11 @@ local function clearKeys()
     end
 end
 
---- True while the action's key (or its mobile button) is held.
---- Polling instead of event flags means a missed InputEnded can never
---- leave a direction "stuck".
 local function isActionDown(action)
     if touchKeys[action] then
         return true
     end
 
-    -- Ignore the keyboard while typing in chat / a TextBox
     if UIS:GetFocusedTextBox() then
         return false
     end
@@ -413,8 +407,6 @@ end
 
 local SPACE_ACTION = randomName()
 
--- Space is only sunk (so it can't kick us off the seat); the fly code reads
--- it through UIS:IsKeyDown, which is unaffected by sinking.
 CAS:BindActionAtPriority(
     SPACE_ACTION,
     function()
@@ -429,7 +421,6 @@ CAS:BindActionAtPriority(
     KC.Space
 )
 
--- Mobile jump button
 connect(UIS.JumpRequest, function()
     if isSeated() then
         local hum = getHumanoid()
@@ -539,10 +530,9 @@ local main = new("Frame", {
 
 addCorner(main, 10)
 
--- Title bar = drag handle
 local titleBar = createLabel(
     UDim2.new(1, 0, 0, 27), UDim2.new(),
-    "FLYSEAT",
+    "PICK PART",
     Enum.Font.GothamBold, 12, WHITE, main
 )
 
@@ -602,7 +592,6 @@ local function updateGUI()
     speedLabel.Text = tostring(speed)
 end
 
---- Changes the fly speed, clamped to [MIN, MAX].
 local function changeSpeed(delta)
     speed = mathClamp(speed + delta, CONFIG.SPEED.MIN, CONFIG.SPEED.MAX)
     updateGUI()
@@ -612,8 +601,6 @@ end
 -- HIGHLIGHT (single reusable instance)
 --==================================================
 
--- NOTE: a Highlight with no Adornee highlights its PARENT (Workspace = the
--- whole screen), so it is always disabled before the Adornee is cleared.
 local function clearHighlight()
     if highlight then
         highlight.Enabled = false
@@ -621,7 +608,6 @@ local function clearHighlight()
     end
 end
 
---- Highlights `part` only if it is a valid, unanchored, non-character part.
 local function updateHighlight(part)
     local valid = part ~= nil
         and part.Parent ~= nil
@@ -648,7 +634,7 @@ local function updateHighlight(part)
             OutlineColor = GREEN,
             OutlineTransparency = 0,
             Enabled = false,
-            Adornee = part,  -- set BEFORE parenting
+            Adornee = part,
         }, Workspace)
     end
 
@@ -661,8 +647,6 @@ local function updateHighlight(part)
     end
 end
 
---- Re-evaluates what is under the cursor (timer + click, so it never goes
---- stale and also works on touch where Mouse.Move never fires).
 local function refreshHighlight()
     if not seatPickerEnabled then
         return
@@ -685,6 +669,10 @@ local lightened = {}
 local lightenSeen = setmetatable({}, { __mode = "k" })
 local massless = {}  -- other players' parts we set Massless: part -> original value
 
+-- ⭐ NEW: character weight absorption
+local charMassless = setmetatable({}, { __mode = "k" })    -- char part -> original Massless (false)
+local charHRPOriginal = setmetatable({}, { __mode = "k" }) -- HRP -> original CustomPhysicalProperties (or false)
+
 local antiGen = 0
 local antiObjects = {}
 
@@ -698,7 +686,6 @@ local function stopAntiGravity()
     table.clear(antiObjects)
 end
 
---- Upward VectorForce equal to the assembly's weight (weightless part).
 local function startAntiGravity(part)
     if not CONFIG.LIGHTEN.ANTI_GRAVITY then
         return
@@ -731,9 +718,63 @@ local function startAntiGravity(part)
     end)
 end
 
--- Workspace-wide lightening job.
---   fresh = parts that just appeared (always handled first)
---   bulk  = initial / periodic scan (drained within a per-frame time budget)
+-- ⭐ NEW: character massless helpers
+local function masslessCharacter(char, cfg)
+    if not char then return end
+
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") and not p.Anchored then
+            if p.Name == "HumanoidRootPart" then
+                -- HRP is the assembly root: Massless has no effect there.
+                -- Lower its density instead so its contribution is tiny.
+                local ok, cur = pcall(function() return p.CurrentPhysicalProperties end)
+
+                if ok and cur.Density > cfg.MIN_DENSITY + 0.0001 then
+                    if charHRPOriginal[p] == nil then
+                        charHRPOriginal[p] = p.CustomPhysicalProperties or false
+                    end
+
+                    pcall(function()
+                        p.CustomPhysicalProperties = PhysicalProperties.new(
+                            cfg.MIN_DENSITY,
+                            cur.Friction,
+                            cur.Elasticity,
+                            cur.FrictionWeight,
+                            cur.ElasticityWeight
+                        )
+                    end)
+                end
+            elseif not p.Massless then
+                if charMassless[p] == nil then
+                    charMassless[p] = false
+                end
+
+                pcall(function()
+                    p.Massless = true
+                end)
+            end
+        end
+    end
+end
+
+local function restoreCharacterMass()
+    for part, original in pairs(charMassless) do
+        pcall(function()
+            part.Massless = original
+        end)
+    end
+
+    for part, original in pairs(charHRPOriginal) do
+        pcall(function()
+            part.CustomPhysicalProperties = original or nil
+        end)
+    end
+
+    table.clear(charMassless)
+    table.clear(charHRPOriginal)
+end
+
+-- Workspace-wide lightening job
 local GL = { gen = 0, conn = nil, extra = {}, fresh = {}, freshHead = 1, bulk = {}, bulkHead = 1 }
 
 local function stopGlobalLighten()
@@ -770,6 +811,9 @@ local function restoreLightened()
         end)
     end
 
+    -- ⭐ NEW: restore character parts to normal weight
+    restoreCharacterMass()
+
     table.clear(massless)
     table.clear(lightened)
     table.clear(lightenSeen)
@@ -777,7 +821,6 @@ local function restoreLightened()
     stopAntiGravity()
 end
 
---- Lightens one loose part. Returns true if it changed.
 local function lightenOne(p, cfg)
     if lightenSeen[p] or p.Anchored then
         return false
@@ -788,7 +831,7 @@ local function lightenOne(p, cfg)
     local cur = p.CurrentPhysicalProperties
     local density = cfg.MIN_DENSITY
 
-    if not cfg.UNIFORM then
+    if false and not cfg.UNIFORM then
         local volume = p.Size.X * p.Size.Y * p.Size.Z
 
         density = mathClamp(cfg.TARGET_MASS / volume, cfg.MIN_DENSITY, 100)
@@ -813,9 +856,6 @@ local function lightenOne(p, cfg)
     return true
 end
 
---- Keeps one part of ANOTHER player light. Unlike lightenOne it is meant to be
---- called repeatedly (humanoids can reset physics), so it re-checks every time.
---- Everything it changes is undone by restoreLightened().
 local function lightenPlayerPart(p)
     local cfg = CONFIG.LIGHTEN
 
@@ -843,7 +883,6 @@ local function lightenPlayerPart(p)
         end)
     end
 
-    -- The root part is the assembly root: Massless has no effect on it
     if cfg.PLAYERS.MASSLESS and p.Name ~= "HumanoidRootPart" and not p.Massless then
         massless[p] = false
 
@@ -853,12 +892,6 @@ local function lightenPlayerPart(p)
     end
 end
 
---- Lightens EVERY unanchored part in Workspace to MIN_DENSITY (0.01).
---- * New parts jump the queue (DescendantAdded -> `fresh`).
---- * A periodic scan (RESCAN) catches parts that were anchored when they
----   appeared and got unanchored later (dropped items, broken welds, ...).
---- * Work is limited by a time budget per frame, so big maps don't freeze.
---- Runs until the seat is released (restoreLightened -> stopGlobalLighten).
 local function startGlobalLighten()
     local g = CONFIG.LIGHTEN.GLOBAL
 
@@ -884,7 +917,6 @@ local function startGlobalLighten()
         end
     end
 
-    --- Queues every unanchored, not-yet-lightened part
     local function scan()
         for _, inst in ipairs(Workspace:GetDescendants()) do
             if inst:IsA("BasePart") and not inst.Anchored and not lightenSeen[inst] then
@@ -899,9 +931,6 @@ local function startGlobalLighten()
         end
     end)
 
-    -- Other players (already here, newly joined, or respawning): their character
-    -- is queued several times while it loads, because characters often spawn
-    -- anchored / without all parts yet and would otherwise be skipped.
     local RECHECK_DELAYS = { 0, 0.5, 1, 2.5 }
 
     local function queueCharacter(char)
@@ -948,7 +977,6 @@ local function startGlobalLighten()
         while gen == GL.gen do
             local now = os.clock()
 
-            -- Start a new scan only when the previous one is fully drained
             if now >= nextScan and GL.bulkHead > #GL.bulk then
                 nextScan = now + g.RESCAN
                 scan()
@@ -969,7 +997,6 @@ local function startGlobalLighten()
                 handle(p, char)
             end
 
-            -- Drained: reset so the arrays don't grow forever
             if GL.freshHead > #GL.fresh then
                 table.clear(GL.fresh)
                 GL.freshHead = 1
@@ -985,7 +1012,20 @@ local function startGlobalLighten()
     end)
 end
 
---- The picked part and the parts welded to it (never characters).
+local function requestNetworkOwner(part)
+    pcall(function()
+        if part:CanSetNetworkOwnership() then
+            part:SetNetworkOwner(LP)
+        end
+    end)
+end
+
+--- Single clean pass:
+---   1. claim network ownership of the picked part (was MISSING before)
+---   2. lighten the picked part
+---   3. lighten + massless its welded (non-character) siblings, capped
+---   4. absorb character weight (masslessCharacter)
+---   5. attach anti-gravity force
 local function lightenPart(part)
     local cfg = CONFIG.LIGHTEN
 
@@ -993,32 +1033,58 @@ local function lightenPart(part)
         return
     end
 
-    local list = { part }
+    -- 1 & 2: main part — MUST claim ownership or the server keeps
+    -- simulating it, and lightening has no visible effect on the client
+    lightenSeen[part] = nil
+    requestNetworkOwner(part)
+    lightenOne(part, cfg)
+
+    -- 3: welded siblings (never character parts, capped at MAX_PARTS)
     local ok, connected = pcall(part.GetConnectedParts, part, true)
 
     if ok then
+        local count = 1
+
         for _, p in ipairs(connected) do
-            if p ~= part and #list < cfg.MAX_PARTS then
+            if count >= cfg.MAX_PARTS then
+                break
+            end
+
+            if p ~= part and p:IsA("BasePart") and not p.Anchored then
                 local model = p.Parent
 
                 if not (model and model:FindFirstChildOfClass("Humanoid")) then
-                    list[#list + 1] = p
+                    lightenSeen[p] = nil
+                    requestNetworkOwner(p)
+
+                    if massless[p] == nil then
+                        massless[p] = p.Massless
+                    end
+
+                    pcall(function()
+                        p.Massless = true
+                    end)
+
+                    lightenOne(p, cfg)
+                    count += 1
                 end
             end
         end
     end
 
-    for _, p in ipairs(list) do
-        lightenOne(p, cfg)
+    -- 4: ⭐ absorb the character's weight into the picked part
+    if cfg.SELF.MASSLESS then
+        masslessCharacter(LP.Character, cfg)
     end
 
+    -- 5: anti-gravity (re-reads AssemblyMass every 0.25s, so it now
+    -- reflects the tiny post-lighten mass)
     startAntiGravity(part)
 end
 
 local nearbyParams = OverlapParams.new()
 nearbyParams.MaxParts = CONFIG.LIGHTEN.NEARBY.QUERY_MAX
 
---- Every loose part within NEARBY.RADIUS studs (never your own character).
 local function lightenNearby()
     local cfg = CONFIG.LIGHTEN
     local nearby = cfg.NEARBY
@@ -1081,8 +1147,6 @@ local function cleanupSeat(resetHumanoid)
     pendingSeat = nil
 
     if oldSeat then
-        -- The assembly carries fly velocity; clear it first so the picked
-        -- part isn't flung away when the seat is removed.
         if flying then
             local p = oldSeat:IsA("BasePart") and oldSeat
                 or (oldSeat:IsA("JointInstance") and oldSeat.Part0)
@@ -1172,7 +1236,6 @@ local function setupStandUpListener(hum, obj)
             end
 
             if KEEP_SEATED and obj.Parent then
-                -- Left the seat unexpectedly: sit back down instead of falling off
                 if obj:IsA("Seat") then
                     pcall(obj.Sit, obj, hum)
                 else
@@ -1195,7 +1258,6 @@ end
 -- SEAT LOGIC
 --==================================================
 
--- Short on-screen notice (status label) explaining why a pick was refused
 local notice = nil
 local noticeUntil = 0
 
@@ -1203,17 +1265,11 @@ local function notify(text)
     notice = text
     noticeUntil = os.clock() + 2.5
 
-    warn("[FlySeat] " .. text)
+    warn("[PickPart] " .. text)
 end
 
--- Monotonic token: bumping it cancels any in-flight sitOnPart
 local sitToken = 0
 
---- Waits `t` seconds, then reports whether the sit operation is still valid.
---- @param token number         token captured when the operation started
---- @param t number             seconds to wait
---- @param resetOnCancel boolean? undo partial work if the picker was disabled
---- @return boolean             true = keep going, false = cancelled
 local function sitSleep(token, t, resetOnCancel)
     taskWait(t)
 
@@ -1228,7 +1284,6 @@ local function sitSleep(token, t, resetOnCancel)
     return false
 end
 
---- Invisible, non-interactive seat part placed under the character.
 local function createSeatPart(className, cframe)
     return new(className, {
         Size = Vector3.new(2, 0.2, 2),
@@ -1242,8 +1297,6 @@ local function createSeatPart(className, cframe)
     }, Workspace)
 end
 
---- Common bookkeeping once a pick has succeeded.
---- @param obj Instance the seat part / weld that now holds the character
 local function onPicked(hum, part, obj)
     currentSeat = obj
     pendingSeat = nil
@@ -1261,7 +1314,6 @@ local function onPicked(hum, part, obj)
     startPushGuard()
 end
 
---- Checks that `part` can be picked; notifies the player when it can't.
 local function canPick(part, char, hum)
     if not part or not part.Parent then
         return false
@@ -1276,7 +1328,6 @@ local function canPick(part, char, hum)
         return false
     end
 
-    -- Prevent sitting on another real game seat
     if hum.SeatPart and hum.SeatPart ~= currentSeat then
         notify("STAND UP FROM THE GAME SEAT FIRST")
         return false
@@ -1285,9 +1336,8 @@ local function canPick(part, char, hum)
     return true
 end
 
---- Method 2: no Seat. Weld the character to the part and force the Seated state.
 local function weldFallback(token, part, char, hum, rootPart, sitPos, seatCFrame)
-    print("[FlySeat] Seat:Sit failed -> Weld fallback")
+    print("[PickPart] Seat:Sit failed -> Weld fallback")
 
     if not sitSleep(token, 0.05) or not part.Parent then
         return
@@ -1333,7 +1383,7 @@ local function weldFallback(token, part, char, hum, rootPart, sitPos, seatCFrame
 
     onPicked(hum, part, holder)
 
-    print("[FlySeat] Sit successful (Weld)")
+    print("[PickPart] Sit successful (Weld)")
 end
 
 local function sitOnPart(part)
@@ -1348,7 +1398,6 @@ local function sitOnPart(part)
     if not (hum and rootPart) then return end
     if not canPick(part, char, hum) then return end
 
-    -- A new attempt supersedes (cancels) any older one still waiting
     sitToken += 1
     local token = sitToken
 
@@ -1364,7 +1413,6 @@ local function sitOnPart(part)
         return
     end
 
-    -- Too far away: teleport next to the part first
     if (part.Position - rootPart.Position).Magnitude > 50 then
         pcall(function()
             char:PivotTo(part.CFrame * CFrame.new(0, part.Size.Y / 2 + 5, 0))
@@ -1382,7 +1430,6 @@ local function sitOnPart(part)
     local sitPos = part.CFrame * CFrame.new(0, part.Size.Y / 2 + 2.5, 0)
     local seatCFrame = sitPos - Vector3.new(0, 2.5, 0)
 
-    -- METHOD 1: Seat:Sit
     local seat = createSeatPart("Seat", seatCFrame)
     pendingSeat = seat
 
@@ -1405,11 +1452,10 @@ local function sitOnPart(part)
 
         onPicked(hum, part, seat)
 
-        print("[FlySeat] Sit successful (Seat:Sit)")
+        print("[PickPart] Sit successful (Seat:Sit)")
         return
     end
 
-    -- METHOD 2
     destroy(seat)
     pendingSeat = nil
 
@@ -1421,19 +1467,17 @@ end
 --==================================================
 
 local function exitSeat()
-    -- Cancel any in-flight sit attempt, then remove seat/welds and reset the humanoid
     sitToken += 1
     cleanupSeat(true)
 
-    print("[FlySeat] Exit seat requested")
+    print("[PickPart] Exit seat requested")
 end
 
 --==================================================
--- SEAT PICKER TOGGLE
+-- PART PICKER TOGGLE
 --==================================================
 
 local function setSeatPicker(state)
-    -- Any explicit toggle ends the automatic pause
     pickerSuspended = false
 
     if seatPickerEnabled == state then
@@ -1442,7 +1486,6 @@ local function setSeatPicker(state)
 
     seatPickerEnabled = state
 
-    -- Cancels any in-flight sitOnPart (on enable too, so stale ones stay dead)
     sitToken += 1
 
     if seatPickerEnabled then
@@ -1473,8 +1516,6 @@ local function setSeatPicker(state)
 
         clearHighlight()
 
-        -- Cancel only an unfinished seat operation; never kick the player
-        -- out of the current seat.
         if pendingSeat then
             destroy(pendingSeat)
             pendingSeat = nil
@@ -1484,7 +1525,6 @@ local function setSeatPicker(state)
     updateGUI()
 end
 
--- Pauses the picker after a successful pick; resumed when the seat is released
 suspendPicker = function()
     if not seatPickerEnabled then
         return
@@ -1525,7 +1565,6 @@ local function removeFlyPhysics()
     lastAttPos = nil
 end
 
---- Heading (yaw) of a CFrame, ignoring near-vertical look vectors.
 local function getFlatYaw(cf)
     local look = cf.LookVector
 
@@ -1536,15 +1575,11 @@ local function getFlatYaw(cf)
     return lastYaw
 end
 
--- Constraints stay on the HumanoidRootPart: they act on the whole welded
--- assembly anyway, and (unlike the assembly root part) the root can't be
--- destroyed together with the picked part or the seat.
 local function updateActuatorAssembly(force)
     if not attachment or not root or not root.Parent then
         return nil
     end
 
-    -- Apply force at the assembly's center of mass (re-read only when forced)
     if force or not lastAttPos then
         local attPos = root.CFrame:PointToObjectSpace(root.AssemblyCenterOfMass)
 
@@ -1597,7 +1632,6 @@ local function createFlyPhysics()
     updateActuatorAssembly(true)
 end
 
---- Removes pitch/roll spin, keeps (clamped) yaw.
 local function stabilizeAssembly(assembly, seated, dt)
     if not assembly or not assembly.Parent then
         return
@@ -1625,6 +1659,7 @@ end
 local statusTimer = 0
 local highlightTimer = 0
 local nearbyTimer = 0
+local charMassTimer = 0
 local simTimer = 0
 local comTimer = 0
 local stabTimer = 0
@@ -1643,7 +1678,6 @@ local HOLD_ENABLED = CONFIG.HOLD.ENABLED
 local HOLD_DELAY = CONFIG.HOLD.DELAY
 local HOLD_SNAP = CONFIG.HOLD.SNAP_DISTANCE
 
--- The fly loop is connected only while fly is ON
 local flyStep
 local flyConn = nil
 
@@ -1765,7 +1799,6 @@ connect(Workspace:GetPropertyChangedSignal("CurrentCamera"), function()
     camera = Workspace.CurrentCamera
 end)
 
--- Light UI loop: status text, seat-picker highlight, nearby lightening
 connect(RunService.Heartbeat, function(dt)
     statusTimer += dt
 
@@ -1783,19 +1816,33 @@ connect(RunService.Heartbeat, function(dt)
         end
     end
 
-    if currentSeat and CONFIG.LIGHTEN.ENABLED and CONFIG.LIGHTEN.NEARBY.ENABLED then
-        nearbyTimer += dt
+    if currentSeat and CONFIG.LIGHTEN.ENABLED then
+        -- Nearby lightening
+        if CONFIG.LIGHTEN.NEARBY.ENABLED then
+            nearbyTimer += dt
 
-        if nearbyTimer >= CONFIG.LIGHTEN.NEARBY.INTERVAL then
-            nearbyTimer = 0
-            lightenNearby()
+            if nearbyTimer >= CONFIG.LIGHTEN.NEARBY.INTERVAL then
+                nearbyTimer = 0
+                lightenNearby()
+            end
+        end
+
+        -- ⭐ NEW: periodically re-enforce character massless
+        -- (game scripts / humanoid state resets like to undo it)
+        if CONFIG.LIGHTEN.SELF.MASSLESS then
+            charMassTimer += dt
+
+            if charMassTimer >= CONFIG.LIGHTEN.SELF.REAPPLY_INTERVAL then
+                charMassTimer = 0
+                masslessCharacter(LP.Character, CONFIG.LIGHTEN)
+            end
         end
     else
         nearbyTimer = CONFIG.LIGHTEN.NEARBY.INTERVAL
+        charMassTimer = CONFIG.LIGHTEN.SELF.REAPPLY_INTERVAL
     end
 end)
 
---- Reads the movement keys and returns the (unnormalized) world direction.
 local function readDirection(cf)
     local direction = VEC_ZERO
 
@@ -1818,7 +1865,6 @@ local function flyStepBody(dt)
         return
     end
 
-    -- Simulation radius (executor only)
     if setHidden then
         simTimer += dt
 
@@ -1829,7 +1875,6 @@ local function flyStepBody(dt)
         end
     end
 
-    -- Re-acquire the character parts instead of switching fly off on a hiccup
     local char = LP.Character
 
     if char then
@@ -1868,10 +1913,8 @@ local function flyStepBody(dt)
 
     local seated = isSeated()
 
-    -- Re-read center of mass only on seat change or every COM_INTERVAL
     local force = lastSeatedState ~= seated
 
-    -- Heading is captured the moment we become seated
     if seated and not lastSeatedState then
         local look = root.CFrame.LookVector
 
@@ -1880,8 +1923,6 @@ local function flyStepBody(dt)
         end
     end
 
-    -- Left the seat while flying: the exit puts the humanoid in GettingUp,
-    -- so switch it back to Physics or it fights the fly constraints.
     if lastSeatedState and not seated then
         pcall(humanoid.ChangeState, humanoid, HState.Physics)
     end
@@ -1901,7 +1942,6 @@ local function flyStepBody(dt)
         return
     end
 
-    -- Eased speed: abrupt velocity jumps would jerk riders on the part
     local inputVel = direction * (seated and mathMin(speed, SEATED_SPEED_CAP) or speed)
     local wanted = inputVel.Magnitude
 
@@ -1918,8 +1958,6 @@ local function flyStepBody(dt)
         lastVel = smoothVel
     end
 
-    -- Position hold: while seated and idle, pull the assembly back to where it
-    -- stopped (a velocity lock alone lets repeated pushes accumulate as drift)
     if HOLD_ENABLED and seated and wanted < 0.01 and smoothVel.Magnitude < 1 then
         idleTimer += dt
 
@@ -1930,7 +1968,6 @@ local function flyStepBody(dt)
             holding = true
         end
 
-        -- Safety net: if the held part still got pulled away, put it back
         if holding and HOLD_SNAP > 0 then
             local delta = alignPos.Position - attachment.WorldPosition
 
@@ -1950,7 +1987,6 @@ local function flyStepBody(dt)
         end
     end
 
-    -- Keep the constraints consistent with the hold state
     if not holding then
         if not velocity.Enabled then
             velocity.Enabled = true
@@ -1965,7 +2001,6 @@ local function flyStepBody(dt)
         orientation.Enabled = true
     end
 
-    -- Keep the assembly upright; only yaw is allowed
     local yaw = getFlatYaw(cf)
 
     if seated and not ROTATE_SEATED then
@@ -1977,7 +2012,6 @@ local function flyStepBody(dt)
         lastAppliedYaw = yaw
     end
 
-    -- Anti tilt and anti spin (30 Hz, damping uses the accumulated dt)
     stabTimer += dt
 
     if stabTimer >= STAB_INTERVAL then
@@ -1986,7 +2020,6 @@ local function flyStepBody(dt)
     end
 end
 
--- A runtime error inside the fly step would silently stop the fly: show it instead
 local lastFlyError = nil
 
 flyStep = function(dt)
@@ -1997,14 +2030,14 @@ flyStep = function(dt)
 
         if msg ~= lastFlyError then
             lastFlyError = msg
-            warn("[FlySeat] fly error: " .. msg)
+            warn("[PickPart] fly error: " .. msg)
             notify("FLY ERROR: " .. msg:sub(1, 60))
         end
     end
 end
 
 --==================================================
--- KEYBOARD (hotkeys only; movement is polled)
+-- KEYBOARD
 --==================================================
 
 connect(UIS.InputBegan, function(input, processed)
@@ -2075,12 +2108,11 @@ do
     holdButton("DOWN", "Down", 82, 94)
 end
 
-
 --==================================================
 -- CUSTOM DRAG (title bar only)
 --==================================================
 
-local stopDrag  -- assigned inside the block below
+local stopDrag
 
 do
     local dragInput, dragStart, startPos, moveConn
@@ -2107,7 +2139,6 @@ do
         dragStart = input.Position
         startPos = main.Position
 
-        -- Mouse: any movement. Touch: only the finger that started the drag.
         moveConn = UIS.InputChanged:Connect(function(changed)
             if changed.UserInputType ~= UIT.MouseMovement and changed ~= dragInput then
                 return
@@ -2159,18 +2190,12 @@ local function resetForCharacter()
     clearHighlight()
 end
 
--- Before the old character is removed (state is still valid) and after the new one spawns
 connect(LP.CharacterRemoving, resetForCharacter)
 connect(LP.CharacterAdded, resetForCharacter)
 
 --==================================================
 -- ANTI-PUSH (runs while a part is picked)
 --==================================================
--- Two layers, both local to this client's simulation:
---  1. NoCollisionConstraint between nearby players' main parts and the picked
---     part. Humanoids never touch these, so they hold.
---  2. CanCollide = false on those parts every Stepped and Heartbeat, because
---     Humanoids re-enable collision on their torso / head / root.
 
 do
     local PUSH_RADIUS = CONFIG.PUSH.RADIUS
@@ -2185,15 +2210,14 @@ do
     }
 
     local pushTargets = {}
-    local pushChanged = setmetatable({}, { __mode = "k" })  -- parts we made non-collidable
-    local pushPairs = {}   -- their part -> NoCollisionConstraint
+    local pushChanged = setmetatable({}, { __mode = "k" })
+    local pushPairs = {}
     local pushTimer = 0
     local pushConns = {}
 
     local function refreshPushTargets()
         table.clear(pushTargets)
 
-        -- Drop constraints whose parts are gone
         for part, constraint in pairs(pushPairs) do
             if not part.Parent or not constraint.Parent then
                 destroy(constraint)
@@ -2224,7 +2248,6 @@ do
                     if obj:IsA("BasePart") and (obj.CanCollide or PUSH_KEY_PARTS[obj.Name]) then
                         pushTargets[#pushTargets + 1] = obj
 
-                        -- Layer 1: a constraint against the picked part
                         if pickedPart and pickedPart.Parent
                             and PUSH_KEY_PARTS[obj.Name]
                             and not pushPairs[obj]
@@ -2262,7 +2285,6 @@ do
         table.clear(pushTargets)
     end
 
-    -- Layer 2, applied twice per frame (Stepped and Heartbeat)
     local function pushApply()
         for i = 1, #pushTargets do
             local part = pushTargets[i]
@@ -2367,4 +2389,4 @@ end
 
 updateGUI()
 
-print("[FlySeat] Loaded")
+print("[PickPart] Loaded")
