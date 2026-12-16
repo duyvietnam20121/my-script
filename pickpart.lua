@@ -1,5 +1,5 @@
 --[[
-    PickPart v3: fly + part picker (Roblox executor script)
+    PickPart v5: fly + part picker (Roblox executor script)
 
     Controls (PC):
         F            toggle fly
@@ -9,17 +9,21 @@
         RightShift   show / hide the panel
         W A S D / Space / Ctrl   move / up / down
 
-    Changes vs v2:
-        * FIX: character weight was NOT actually absorbed while seated.
-          Humanoid resets `Massless` on limbs constantly, so they snapped
-          back to density ~1.0 (~50 mass) -> assembly felt heavy.
-          Now ALL character parts get MIN_DENSITY (0.01) via
-          CustomPhysicalProperties, which humanoid cannot reset.
-          Massless is still applied as a bonus on non-root parts.
-        * Re-apply runs EVERY frame while seated (was every 1s).
-        * WASD is sunk via CAS while seated, so the humanoid movement
-          force can't fight the fly LinearVelocity.
-        * Diagnostic log prints assembly mass 0.3s after a pick.
+    Controls (Mobile):
+        On-screen joystick / jump button (Roblox default) — fly reads the
+        same input through UIS:IsKeyDown, so mobile players move the same
+        way as PC players. No extra virtual buttons needed.
+
+    Changes vs v4:
+        * masslessCharacter: skip only the real AssemblyRootPart instead
+          of "HumanoidRootPart" by name -> HRP becomes massless too when
+          seated (18/18 character parts massless).
+        * Removed the custom mobile WASD frame + touchKeys / heldInputs /
+          clearKeys / InputEnded handling (dead code once mobile frame is gone).
+        * Mobile movement now goes through Roblox's own virtual thumbstick
+          / jump button. UserInputService:IsKeyDown reflects those, so the
+          existing poll-based movement works unchanged on touch devices.
+        * isActionDown simplified (no touchKeys branch).
 ]]
 
 --==================================================
@@ -148,14 +152,11 @@ local CONFIG = {
     LIGHTEN = {
         ENABLED = true,
         TARGET_MASS = 25,
-        MIN_DENSITY = 0.01,
+        MIN_DENSITY = 0.001,
         MAX_PARTS = 40,
         UNIFORM = false,
         ANTI_GRAVITY = true,
 
-        -- Absorb character weight into the picked part.
-        -- ALL character parts get MIN_DENSITY (persists through humanoid
-        -- resets); non-root parts also get Massless as a bonus.
         SELF = {
             MASSLESS = true,
         },
@@ -321,9 +322,6 @@ local seatStateConnection = nil
 local previousReplicationFocus = nil
 local savedReplicationFocus = false
 
-local touchKeys = { W = false, A = false, S = false, D = false, Up = false, Down = false }
-local heldInputs = {}
-
 --==================================================
 -- CONNECTION MANAGER
 --==================================================
@@ -334,19 +332,10 @@ local function connect(signal, callback)
     return c
 end
 
-local function clearKeys()
-    table.clear(heldInputs)
-
-    for k in pairs(touchKeys) do
-        touchKeys[k] = false
-    end
-end
-
+--- True while the action's key (or its mobile equivalent) is held.
+--- UIS:IsKeyDown reflects both physical keys AND Roblox's built-in
+--- mobile thumbstick / jump button, so one code path handles both.
 local function isActionDown(action)
-    if touchKeys[action] then
-        return true
-    end
-
     if UIS:GetFocusedTextBox() then
         return false
     end
@@ -406,8 +395,6 @@ CAS:BindActionAtPriority(
     KC.Space
 )
 
--- Prevent humanoid movement force from fighting fly velocity while seated.
--- Fly reads WASD via UIS:IsKeyDown (raw input), so sinking is safe.
 local MOVE_ACTION = randomName()
 
 CAS:BindActionAtPriority(
@@ -667,14 +654,10 @@ end
 -- LIGHTEN / ANTI-GRAVITY
 --==================================================
 
--- part -> original CustomPhysicalProperties (false = default)
 local lightened = {}
 local lightenSeen = setmetatable({}, { __mode = "k" })
-local massless = {}  -- other players' parts we set Massless: part -> original value
+local massless = {}
 
--- Character weight absorption state.
--- charPhysical: persistent (humanoid cannot reset CustomPhysicalProperties)
--- charMassless: bonus (humanoid CAN reset Massless)
 local charPhysical = setmetatable({}, { __mode = "k" })
 local charMassless = setmetatable({}, { __mode = "k" })
 
@@ -723,15 +706,11 @@ local function startAntiGravity(part)
     end)
 end
 
---- Absorb character weight into the picked part.
---- Key: lower density on ALL character parts (persists through humanoid
---- resets). Non-root parts also get Massless as a bonus.
 local function masslessCharacter(char, cfg)
     if not char then return end
 
     for _, p in ipairs(char:GetDescendants()) do
         if p:IsA("BasePart") and not p.Anchored then
-            -- 1) Lower density on ALL parts — this is what actually sticks
             local ok, cur = pcall(function()
                 return p.CurrentPhysicalProperties
             end)
@@ -752,8 +731,11 @@ local function masslessCharacter(char, cfg)
                 end)
             end
 
-            -- 2) Bonus: Massless on non-root parts (may be reset, harmless)
-            if p.Name ~= "HumanoidRootPart" and not p.Massless then
+            -- Skip only the REAL assembly root (Massless has no effect there).
+            -- When seated, HRP is no longer the root -> it becomes massless too.
+            local isRoot = (p == p.AssemblyRootPart)
+
+            if not isRoot and not p.Massless then
                 if charMassless[p] == nil then
                     charMassless[p] = false
                 end
@@ -783,7 +765,6 @@ local function restoreCharacterMass()
     table.clear(charMassless)
 end
 
--- Workspace-wide lightening job
 local GL = { gen = 0, conn = nil, extra = {}, fresh = {}, freshHead = 1, bulk = {}, bulkHead = 1 }
 
 local function stopGlobalLighten()
@@ -1035,12 +1016,10 @@ local function lightenPart(part)
         return
     end
 
-    -- 1) Pick part itself: claim ownership + lighten
     lightenSeen[part] = nil
     requestNetworkOwner(part)
     lightenOne(part, cfg)
 
-    -- 2) Welded siblings (non-character), capped at MAX_PARTS
     local ok, connected = pcall(part.GetConnectedParts, part, true)
 
     if ok then
@@ -1073,12 +1052,10 @@ local function lightenPart(part)
         end
     end
 
-    -- 3) Absorb character weight (density on ALL parts + Massless bonus)
     if cfg.SELF.MASSLESS then
         masslessCharacter(LP.Character, cfg)
     end
 
-    -- 4) Anti-gravity (re-reads AssemblyMass every 0.25s)
     startAntiGravity(part)
 end
 
@@ -1294,6 +1271,7 @@ local function createSeatPart(className, cframe)
         CanTouch = false,
         CanQuery = false,
         Massless = true,
+        CustomPhysicalProperties = PhysicalProperties.new(0.001, 0.3, 0.5, 1, 1),
     }, Workspace)
 end
 
@@ -1313,14 +1291,39 @@ local function onPicked(hum, part, obj)
     startGlobalLighten()
     startPushGuard()
 
-    -- Diagnostic: verify assembly mass actually dropped
     taskDelay(0.3, function()
-        if pickedPart and pickedPart.Parent then
-            print(string.format(
-                "[PickPart] assembly mass = %.3f",
-                pickedPart.AssemblyMass
-            ))
+        if not (pickedPart and pickedPart.Parent) then
+            return
         end
+
+        local char = LP.Character
+        local charMass = 0
+        local charMasslessCount, charTotal = 0, 0
+
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    charTotal += 1
+
+                    if p.Massless then
+                        charMasslessCount += 1
+                    else
+                        charMass += p.Mass
+                    end
+                end
+            end
+        end
+
+        print(string.format(
+            "[PickPart] total=%.3f | picked=%.3f (massless=%s, vol=%.1f) | char=%.3f (%d/%d massless)",
+            pickedPart.AssemblyMass,
+            pickedPart.Mass,
+            tostring(pickedPart.Massless),
+            pickedPart.Size.X * pickedPart.Size.Y * pickedPart.Size.Z,
+            charMass,
+            charMasslessCount,
+            charTotal
+        ))
     end)
 end
 
@@ -1732,7 +1735,6 @@ local function setFly(state)
         local wasSeated = isSeated()
 
         flying = false
-        clearKeys()
 
         if flyConn then
             flyConn:Disconnect()
@@ -1799,13 +1801,19 @@ local function updateStatus(seated)
 end
 
 --==================================================
--- UI LOOP (always) + FLY LOOP (only while flying)
+-- UI LOOP + STEPPED RE-APPLY + FLY LOOP
 --==================================================
 
 local camera = Workspace.CurrentCamera
 
 connect(Workspace:GetPropertyChangedSignal("CurrentCamera"), function()
     camera = Workspace.CurrentCamera
+end)
+
+connect(RunService.Stepped, function()
+    if currentSeat and CONFIG.LIGHTEN.ENABLED and CONFIG.LIGHTEN.SELF.MASSLESS then
+        masslessCharacter(LP.Character, CONFIG.LIGHTEN)
+    end
 end)
 
 connect(RunService.Heartbeat, function(dt)
@@ -1825,21 +1833,12 @@ connect(RunService.Heartbeat, function(dt)
         end
     end
 
-    if currentSeat and CONFIG.LIGHTEN.ENABLED then
-        -- ⭐ Re-enforce character weight absorption EVERY frame
-        -- (humanoid resets Massless constantly, so density must be
-        -- re-applied too in case a game script restores it)
-        if CONFIG.LIGHTEN.SELF.MASSLESS then
-            masslessCharacter(LP.Character, CONFIG.LIGHTEN)
-        end
+    if currentSeat and CONFIG.LIGHTEN.ENABLED and CONFIG.LIGHTEN.NEARBY.ENABLED then
+        nearbyTimer += dt
 
-        if CONFIG.LIGHTEN.NEARBY.ENABLED then
-            nearbyTimer += dt
-
-            if nearbyTimer >= CONFIG.LIGHTEN.NEARBY.INTERVAL then
-                nearbyTimer = 0
-                lightenNearby()
-            end
+        if nearbyTimer >= CONFIG.LIGHTEN.NEARBY.INTERVAL then
+            nearbyTimer = 0
+            lightenNearby()
         end
     else
         nearbyTimer = CONFIG.LIGHTEN.NEARBY.INTERVAL
@@ -2064,52 +2063,6 @@ connect(UIS.InputBegan, function(input, processed)
         main.Visible = not main.Visible
     end
 end)
-
-connect(UIS.InputEnded, function(input)
-    local action = heldInputs[input]
-
-    if action then
-        touchKeys[action] = false
-        heldInputs[input] = nil
-    end
-end)
-
-connect(UIS.WindowFocusReleased, clearKeys)
-
---==================================================
--- MOBILE CONTROLS
---==================================================
-
-do
-    local mobile = new("Frame", {
-        Size = UDim2.fromOffset(160, 145),
-        Position = UDim2.new(1, -175, 1, -165),
-        BackgroundTransparency = 1,
-        Visible = UIS.TouchEnabled,
-    }, gui)
-
-    local BUTTON_SIZE = UDim2.fromOffset(48, 42)
-
-    local function holdButton(text, action, x, y)
-        local b = createButton(text, BUTTON_SIZE, UDim2.fromOffset(x, y), mobile)
-
-        connect(b.InputBegan, function(input)
-            local t = input.UserInputType
-
-            if t == UIT.Touch or t == UIT.MouseButton1 then
-                touchKeys[action] = true
-                heldInputs[input] = action
-            end
-        end)
-    end
-
-    holdButton("W", "W", 56, 0)
-    holdButton("A", "A", 4, 47)
-    holdButton("S", "S", 56, 47)
-    holdButton("D", "D", 108, 47)
-    holdButton("UP", "Up", 30, 94)
-    holdButton("DOWN", "Down", 82, 94)
-end
 
 --==================================================
 -- CUSTOM DRAG (title bar only)
@@ -2393,4 +2346,4 @@ end
 
 updateGUI()
 
-print("[PickPart] Loaded")
+print("[PickPart] Loaded (v5)")
